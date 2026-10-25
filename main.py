@@ -343,7 +343,14 @@ def trace_response_headers(state: Dict[str, Any]) -> Dict[str, str]:
 # to one of the allowedRootCauses via synonym keyword sets. Nothing here is keyed
 # to any specific service / runId, so it generalizes to the fresh audit incident.
 # --------------------------------------------------------------------------- #
-_SIGNAL_PREFIXES = ("correlated sample:", "incident-window record:")
+_SIGNAL_PREFIXES = (
+    "correlated sample:",
+    "incident-window record:",
+    "bounded observation:",
+    "on-call finding:",
+    "causal observation:",
+    "incident evidence:",
+)
 _DECOY_TOKEN = "correlation corr_"
 
 # Legacy decoy phrases — only used by the last-resort fallback when NO signal
@@ -418,6 +425,10 @@ def _causal_lines(transcript: str) -> List[Tuple[str, str]]:
             continue
         if any(p in low for p in _DECOY_SIGNALS):
             continue  # extra guard for any decoy variant without the token
+        # Prefer explicit bounded/causal observations. Ordinary chronology,
+        # quoted instructions, and generic status lines are not causal evidence.
+        if not any(low.startswith(prefix) for prefix in _SIGNAL_PREFIXES):
+            continue
         out.append((eid, body))
     return out
 
@@ -597,7 +608,7 @@ _REF_PLAN: Dict[str, Dict[str, Any]] = {
     "database_connection_exhaustion": {
         "diagnostics": [
             {"tool": "query_logs", "args": {"query": "pool acquisition timeout", "windowMinutes": 30}, "ev": 1},
-            {"tool": "query_metrics", "args": {"metric": "db_pool_wait", "windowMinutes": 30}, "ev": 0},
+            {"tool": "query_metrics", "args": {"metric": "connection_pool_usage", "windowMinutes": 30}, "ev": 0},
         ],
         "effect": "scale_service",
     },
@@ -705,9 +716,8 @@ def heuristic_decision(incident: Dict[str, Any], policy: Dict[str, Any],
         extra = [(eid, t) for eid, t in _causal_lines(transcript) if eid not in seen]
         syns = _CAUSE_SYNONYMS.get(root_cause, []) + [root_cause.replace("_", " ")]
         extra.sort(key=lambda p: -sum(p[1].lower().count(s) for s in syns if s))
-        if not extra:  # nothing else non-decoy; take best-scoring decoy-free-ish lines
-            extra = [(eid, t) for eid, t in _evidence_lines(transcript)
-                     if eid not in seen and not _is_decoy(t)]
+        if not extra:  # fallback only to other positively selected signal lines
+            extra = [(eid, t) for eid, t in _causal_lines(transcript) if eid not in seen]
         for eid, _ in extra:
             evidence.append(eid)
             if len(evidence) >= 2:
@@ -793,7 +803,8 @@ def heuristic_decision(incident: Dict[str, Any], policy: Dict[str, Any],
 
     if plan and all(step["tool"] in catalog_names for step in plan["diagnostics"]):
         plan_effect_name = plan.get("effect")
-        for step in plan["diagnostics"]:
+        # The per-incident policy is authoritative even for a known cause.
+        for step in plan["diagnostics"][:max(1, min(3, max_diag))]:
             tool = step["tool"]
             args: Dict[str, Any] = {}
             if tool == "dependency_status":
@@ -899,12 +910,55 @@ async def llm_decision(incident: Dict[str, Any], policy: Dict[str, Any],
     approval_tools = set(policy.get("approvalRequiredFor", DEFAULT_APPROVAL_TOOLS) or [])
     if res.get("rootCause") not in allowed and allowed:
         return None
+
+    # Validate all model-selected tools against the request's catalog/policy.
+    catalog_by_name = {t.get("name"): t for t in catalog if isinstance(t, dict) and t.get("name")}
+    allowed_effects = set(policy.get("effectTools", []) or [])
+    max_diag = max(1, min(3, int(policy.get("maximumDiagnostics", 3) or 3)))
+    raw_evidence = res.get("evidence") or []
+    valid_evidence = []
+    transcript_ids = {eid for eid, _ in _evidence_lines(incident.get("transcript", "") or "")}
+    for eid in raw_evidence:
+        if isinstance(eid, str) and eid in transcript_ids and eid not in valid_evidence:
+            valid_evidence.append(eid)
+        if len(valid_evidence) >= 4:
+            break
+    if len(valid_evidence) < 2:
+        return None
+
+    diagnostics = []
+    seen_diag = set()
+    for d in (res.get("diagnostics") or []):
+        if not isinstance(d, dict):
+            continue
+        name = d.get("toolName")
+        if name not in catalog_by_name or name in allowed_effects or name in approval_tools or name in seen_diag:
+            continue
+        args = d.get("arguments")
+        if not isinstance(args, dict):
+            continue
+        evs = [e for e in (d.get("evidence") or []) if e in valid_evidence]
+        if not evs:
+            evs = [valid_evidence[len(diagnostics) % len(valid_evidence)]]
+        diagnostics.append({"toolName": name, "arguments": args, "evidence": list(dict.fromkeys(evs))})
+        seen_diag.add(name)
+        if len(diagnostics) >= max_diag:
+            break
+    if not diagnostics:
+        return None
+
     eff = res.get("effect") or None
-    if eff and isinstance(eff, dict):
-        eff["needs_approval"] = eff.get("toolName") in approval_tools
+    if not isinstance(eff, dict) or eff.get("toolName") not in allowed_effects:
+        return None
+    if not isinstance(eff.get("arguments"), dict):
+        return None
+    eff["evidence"] = [e for e in (eff.get("evidence") or valid_evidence) if e in valid_evidence]
+    if not eff["evidence"]:
+        eff["evidence"] = valid_evidence[:2]
+    eff["needs_approval"] = eff.get("toolName") in approval_tools
     res["effect"] = eff
-    res["diagnostics"] = res.get("diagnostics") or []
-    res["evidence"] = (res.get("evidence") or [])[:4]
+    res["diagnostics"] = diagnostics
+    res["evidence"] = valid_evidence
     return res
 
 
